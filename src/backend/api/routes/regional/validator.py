@@ -19,7 +19,6 @@ from sqlalchemy.orm import Session
 
 from auth import get_current_wims_user, get_national_validator
 from auth import get_db_with_rls
-from database import set_rls_context
 from services.analytics_read_model import sync_incident_to_analytics
 from services.audit_export_orchestration import (
     AuditExportAuditError,
@@ -367,7 +366,7 @@ async def correct_verified_incident(
     if current_user.get("role") not in ("NATIONAL_VALIDATOR", "NATIONAL_ANALYST"):
         raise HTTPException(status_code=403, detail="Insufficient role")
 
-    corrector_user_id = uuid.UUID(current_user["user_id"])
+    corrector_user_id = uuid.UUID(str(current_user["user_id"]))
 
     incident_row = db.execute(
         text("""
@@ -539,22 +538,16 @@ async def correct_verified_incident(
             request=request,
         )
 
+        sync_incident_to_analytics(db, inc_id, strict=True)
         db.commit()
 
     except HTTPException:
+        db.rollback()
         raise
-    except Exception as e:
+    except Exception:
         db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-
-    try:
-        # SET LOCAL resets on commit; re-apply RLS context before the analytics sync.
-        set_rls_context(db, corrector_user_id)
-        sync_incident_to_analytics(db, inc_id)
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        logger.exception("Analytics sync failed for corrected incident %s: %s", inc_id, e)
+        logger.exception("Correction failed for incident %s — transaction rolled back", inc_id)
+        raise HTTPException(status_code=500, detail="Failed to apply incident correction")
 
     # Publish real-time SSE event (fire-and-forget)
     task = asyncio.create_task(

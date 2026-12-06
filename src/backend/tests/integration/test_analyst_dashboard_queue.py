@@ -19,6 +19,7 @@ Standards enforced:
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -215,22 +216,19 @@ class TestPhase1Foundation:
     # -- AQ-03: Sync populates new columns -------------------------------
 
     def test_sync_incident_populates_casualty_columns(self):
-        """sync_incident_to_analytics must insert civilian_injured/deaths etc."""
-        import inspect
-        from services.analytics_read_model import sync_incident_to_analytics
-
-        source = inspect.getsource(sync_incident_to_analytics)
-        assert "civilian_injured" in source, "sync must populate civilian_injured"
-        assert "civilian_deaths" in source, "sync must populate civilian_deaths"
-        assert "total_response_time_minutes" in source, "sync must populate response time"
-
-    def test_sync_incident_populates_station(self):
-        """sync_incident_to_analytics must populate fire_station_name."""
-        import inspect
-        from services.analytics_read_model import sync_incident_to_analytics
-
-        source = inspect.getsource(sync_incident_to_analytics)
-        assert "fire_station_name" in source, "sync must populate fire_station_name"
+        """The canonical projector updates the fields exposed by analyst filters."""
+        sql = (
+            Path(__file__).resolve().parents[3]
+            / "postgres-init"
+            / "zz_analytics_incident_projection.sql"
+        ).read_text(encoding="utf-8")
+        for column in (
+            "civilian_injured",
+            "civilian_deaths",
+            "total_response_time_minutes",
+            "fire_station_name",
+        ):
+            assert f"{column} = EXCLUDED.{column}" in sql
 
 
 # ===========================================================================

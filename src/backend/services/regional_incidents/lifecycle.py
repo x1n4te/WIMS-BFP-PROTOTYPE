@@ -21,6 +21,7 @@ from services.duplicate_detection import check_for_duplicate
 from services.information_emergencies import ensure_incident_emergency_draft
 from services.regional_incidents.helpers import (
     DuplicateClientIdError,
+    _ivh_has_column,
     compute_incident_data_hash,
 )
 from services.regional_incidents.policies import (
@@ -731,6 +732,9 @@ def verify_incident_command(
                 actor_user_id=str(validator_user_id),
                 require_civilian_link=True,
             )
+        sync_incident_to_analytics(db, incident_id, strict=True)
+        if parent_to_archive:
+            sync_incident_to_analytics(db, parent_to_archive, strict=True)
         db.commit()
     except DuplicateClientIdError:
         db.rollback()
@@ -742,11 +746,6 @@ def verify_incident_command(
             status_code=500,
             detail="Failed to apply verification action — transaction rolled back",
         )
-
-    sync_incident_to_analytics(db, incident_id)
-    if parent_to_archive:
-        sync_incident_to_analytics(db, parent_to_archive)
-    db.commit()
 
     log_system_audit(
         db=db,
@@ -929,6 +928,24 @@ def bulk_approve_pending_incidents(
     }
 
 
+def _archive_decision_replayed(
+    db: Session, incident_id: int, actor_id: Any, client_id: str | None, action: str
+) -> bool:
+    if not client_id or not _ivh_has_column(db, "client_id"):
+        return False
+    return bool(
+        db.execute(
+            text("""
+                SELECT 1 FROM wims.incident_verification_history
+                WHERE client_id = CAST(:cid AS uuid)
+                  AND target_type = 'OFFICIAL' AND target_id = :iid
+                  AND action_by_user_id = CAST(:actor AS uuid) AND action_label = :action
+            """),
+            {"cid": client_id, "iid": incident_id, "actor": str(actor_id), "action": action},
+        ).scalar_one_or_none()
+    )
+
+
 def archive_finalized_incident(
     db: Session,
     *,
@@ -943,11 +960,16 @@ def archive_finalized_incident(
             FROM wims.fire_incidents
             WHERE incident_id = :iid
               AND is_archived = FALSE
+            FOR UPDATE
         """),
         {"iid": incident_id},
     ).fetchone()
 
     if incident is None:
+        # The row may have changed while FOR UPDATE waited. Recheck the
+        # append-only decision in a fresh statement before reporting a miss.
+        if _archive_decision_replayed(db, incident_id, validator_user_id, client_id, "ARCHIVED"):
+            return {"status": "already_applied", "incident_id": incident_id}
         raise HTTPException(status_code=404, detail="Incident not found or already archived")
 
     current_status = incident[1]
@@ -981,6 +1003,7 @@ def archive_finalized_incident(
             action_label="ARCHIVED",
             client_id=client_id,
         )
+        sync_incident_to_analytics(db, incident_id, strict=True)
         db.commit()
     except DuplicateClientIdError:
         db.rollback()
@@ -990,8 +1013,6 @@ def archive_finalized_incident(
         logger.exception("Failed to archive incident_id=%s", incident_id)
         raise HTTPException(status_code=500, detail="Archive failed — transaction rolled back")
 
-    sync_incident_to_analytics(db, incident_id)
-    db.commit()
     return {"status": "archived", "incident_id": incident_id}
 
 
@@ -1009,11 +1030,14 @@ def unarchive_finalized_incident(
             FROM wims.fire_incidents
             WHERE incident_id = :iid
               AND is_archived = TRUE
+            FOR UPDATE
         """),
         {"iid": incident_id},
     ).fetchone()
 
     if incident is None:
+        if _archive_decision_replayed(db, incident_id, actor_user_id, client_id, "UNARCHIVED"):
+            return {"status": "already_applied", "incident_id": incident_id}
         raise HTTPException(status_code=404, detail="Archived incident not found")
 
     current_status = incident[1]
@@ -1047,6 +1071,7 @@ def unarchive_finalized_incident(
             action_label="UNARCHIVED",
             client_id=client_id,
         )
+        sync_incident_to_analytics(db, incident_id, strict=True)
         db.commit()
     except DuplicateClientIdError:
         db.rollback()
@@ -1056,6 +1081,4 @@ def unarchive_finalized_incident(
         logger.exception("Failed to unarchive incident_id=%s", incident_id)
         raise HTTPException(status_code=500, detail="Unarchive failed — transaction rolled back")
 
-    sync_incident_to_analytics(db, incident_id)
-    db.commit()
     return {"status": "unarchived", "incident_id": incident_id}
