@@ -61,128 +61,18 @@ def _append_common_filters(
     append_common_filters(clauses, params, filters)
 
 
-def sync_incident_to_analytics(db: Session, incident_id: int) -> None:
-    """
-    Sync a single incident into analytics_incident_facts.
-    Call after create/update of fire_incidents or incident_nonsensitive_details.
-    - If VERIFIED and not archived: upsert into facts.
-    - Else: remove from facts.
-    """
+def sync_incident_to_analytics(db: Session, incident_id: int, *, strict: bool = False) -> None:
+    """Project one fact. Official transitions use strict mode and own the transaction."""
     try:
-        row = db.execute(
-            text("""
-                SELECT fi.incident_id, fi.region_id, fi.location, fi.verification_status, fi.is_archived,
-                       nd.notification_dt, nd.alarm_level, nd.general_category,
-                       nd.civilian_injured, nd.civilian_deaths,
-                       nd.firefighter_injured, nd.firefighter_deaths,
-                       nd.total_response_time_minutes, nd.estimated_damage_php,
-                       nd.fire_station_name, nd.city_municipality, nd.province_district
-                FROM wims.fire_incidents fi
-                LEFT JOIN wims.incident_nonsensitive_details nd ON nd.incident_id = fi.incident_id
-                WHERE fi.incident_id = :iid
-            """),
-            {"iid": incident_id},
-        ).fetchone()
-    except Exception as e:
-        logger.warning(
-            "Analytics sync: failed to fetch incident %s from fire_incidents: %s",
-            incident_id,
-            e,
-        )
-        db.rollback()
-        return
-
-    if row is None:
-        return
-
-    verification_status = row[3]
-    is_archived = row[4]
-    if verification_status != "VERIFIED" or is_archived:
-        try:
-            db.execute(
-                text("DELETE FROM wims.analytics_incident_facts WHERE incident_id = :iid"),
-                {"iid": incident_id},
-            )
-        except Exception as e:
-            logger.warning(
-                "Analytics sync: failed to delete stale facts for incident %s: %s",
-                incident_id,
-                e,
-            )
-            db.rollback()
-        return
-
-    notification_dt = row[5]
-    notification_date = notification_dt.date() if notification_dt else None
-    alarm_level = row[6]
-    general_category = row[7]
-    civilian_injured = row[8] or 0
-    civilian_deaths = row[9] or 0
-    firefighter_injured = row[10] or 0
-    firefighter_deaths = row[11] or 0
-    total_response_time_minutes = row[12]
-    estimated_damage_php = row[13]
-    fire_station_name = row[14]
-    municipality_name = row[15]
-    province_name = row[16]
-
-    try:
-        db.execute(
-            text("""
-                INSERT INTO wims.analytics_incident_facts
-                    (incident_id, region_id, location, notification_dt, notification_date,
-                     alarm_level, general_category,
-                     civilian_injured, civilian_deaths, firefighter_injured, firefighter_deaths,
-                     total_response_time_minutes, estimated_damage_php,
-                     fire_station_name, municipality_name, province_name)
-                SELECT :iid, :region_id, location, :notification_dt, :notification_date,
-                       :alarm_level, :general_category,
-                       :civilian_injured, :civilian_deaths, :firefighter_injured, :firefighter_deaths,
-                       :total_response_time_minutes, :estimated_damage_php,
-                       :fire_station_name, :municipality_name, :province_name
-                FROM wims.fire_incidents WHERE incident_id = :iid
-                ON CONFLICT (incident_id) DO UPDATE SET
-                    region_id = EXCLUDED.region_id,
-                    location = EXCLUDED.location,
-                    notification_dt = EXCLUDED.notification_dt,
-                    notification_date = EXCLUDED.notification_date,
-                    alarm_level = EXCLUDED.alarm_level,
-                    general_category = EXCLUDED.general_category,
-                    civilian_injured = EXCLUDED.civilian_injured,
-                    civilian_deaths = EXCLUDED.civilian_deaths,
-                    firefighter_injured = EXCLUDED.firefighter_injured,
-                    firefighter_deaths = EXCLUDED.firefighter_deaths,
-                    total_response_time_minutes = EXCLUDED.total_response_time_minutes,
-                    estimated_damage_php = EXCLUDED.estimated_damage_php,
-                    fire_station_name = EXCLUDED.fire_station_name,
-                    municipality_name = EXCLUDED.municipality_name,
-                    province_name = EXCLUDED.province_name,
-                    synced_at = now()
-            """),
-            {
-                "iid": incident_id,
-                "region_id": row[1],
-                "notification_dt": notification_dt,
-                "notification_date": notification_date,
-                "alarm_level": alarm_level,
-                "general_category": general_category,
-                "civilian_injured": civilian_injured,
-                "civilian_deaths": civilian_deaths,
-                "firefighter_injured": firefighter_injured,
-                "firefighter_deaths": firefighter_deaths,
-                "total_response_time_minutes": total_response_time_minutes,
-                "estimated_damage_php": estimated_damage_php,
-                "fire_station_name": fire_station_name,
-                "municipality_name": municipality_name,
-                "province_name": province_name,
-            },
-        )
-    except Exception as e:
-        logger.warning(
-            "Analytics sync: failed to upsert incident %s into facts: %s",
-            incident_id,
-            e,
-        )
+        visible = db.execute(
+            text("SELECT wims.project_analytics_incident(:iid)"), {"iid": incident_id}
+        ).scalar_one()
+        if strict and not visible:
+            raise RuntimeError("Cannot project an incident outside the actor's scope")
+    except Exception:
+        if strict:
+            raise
+        logger.exception("Analytics sync failed for incident %s", incident_id)
         db.rollback()
 
 

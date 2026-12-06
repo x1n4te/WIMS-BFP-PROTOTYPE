@@ -1,7 +1,7 @@
 """Unit tests for analytics sync rollback and RLS-context behaviour.
 
 Covers:
-- T1: sync_incident_to_analytics rollback on exception paths (SELECT, DELETE, UPSERT)
+- T1: sync_incident_to_analytics ownership of the projection transaction
 - T2: upload_incident_bundle guarded second commit failure and per-iteration RLS re-apply
 """
 
@@ -45,126 +45,41 @@ def _encoder_user():
 
 
 class TestAnalyticsSyncRollback:
-    def test_rollback_on_select_failure(self):
-        """SELECT exception → db.rollback() is called and function returns early."""
+    def test_best_effort_mode_keeps_legacy_rollback_behavior(self):
         db = MagicMock()
-        db.execute.side_effect = RuntimeError("connection lost")
+        db.execute.side_effect = RuntimeError("projection failed")
 
         sync_incident_to_analytics(db, 42)
 
         db.rollback.assert_called_once()
 
-    def test_rollback_on_delete_failure(self):
-        """DELETE exception → db.rollback() called; function still returns normally."""
+    def test_strict_mode_leaves_transaction_to_caller(self):
         db = MagicMock()
+        db.execute.side_effect = RuntimeError("projection failed")
 
-        # SELECT succeeds: VERIFIED=False → triggers DELETE path
-        select_row = MagicMock()
-        select_row.__getitem__ = lambda self, idx: {
-            0: 42,
-            1: 1,
-            2: None,
-            3: "PENDING",
-            4: False,
-            5: None,
-            6: None,
-            7: None,
-            8: 0,
-            9: 0,
-            10: 0,
-            11: 0,
-            12: None,
-            13: None,
-            14: None,
-            15: None,
-            16: None,
-        }[idx]
-        select_result = MagicMock()
-        select_result.fetchone.return_value = select_row
+        with pytest.raises(RuntimeError, match="projection failed"):
+            sync_incident_to_analytics(db, 42, strict=True)
 
-        # DELETE fails on second call
-        db.execute.side_effect = [
-            select_result,
-            RuntimeError("delete failed"),
-        ]
-
-        sync_incident_to_analytics(db, 42)
-
-        assert db.execute.call_count == 2
-        db.rollback.assert_called_once()
-
-    def test_rollback_on_upsert_failure(self):
-        """UPSERT exception → db.rollback() called; function still returns normally."""
-        db = MagicMock()
-
-        # SELECT succeeds: VERIFIED=True, not archived → triggers UPSERT
-        select_row = MagicMock()
-        select_row.__getitem__ = lambda self, idx: {
-            0: 42,
-            1: 1,
-            2: None,
-            3: "VERIFIED",
-            4: False,
-            5: MagicMock(),
-            6: "3",
-            7: "Structural",
-            8: 0,
-            9: 0,
-            10: 0,
-            11: 0,
-            12: None,
-            13: None,
-            14: None,
-            15: None,
-            16: None,
-        }[idx]
-        select_result = MagicMock()
-        select_result.fetchone.return_value = select_row
-
-        # UPSERT fails on second call
-        db.execute.side_effect = [
-            select_result,
-            RuntimeError("upsert failed"),
-        ]
-
-        sync_incident_to_analytics(db, 42)
-
-        assert db.execute.call_count == 2
-        db.rollback.assert_called_once()
-
-    def test_no_rollback_on_success(self):
-        """Happy path: no exception → db.rollback() is NOT called by sync_incident_to_analytics."""
-        db = MagicMock()
-
-        select_row = MagicMock()
-        select_row.__getitem__ = lambda self, idx: {
-            0: 42,
-            1: 1,
-            2: None,
-            3: "VERIFIED",
-            4: False,
-            5: MagicMock(),
-            6: "3",
-            7: "Structural",
-            8: 0,
-            9: 0,
-            10: 0,
-            11: 0,
-            12: None,
-            13: None,
-            14: None,
-            15: None,
-            16: None,
-        }[idx]
-        select_result = MagicMock()
-        select_result.fetchone.return_value = select_row
-
-        db.execute.return_value = select_result
-
-        sync_incident_to_analytics(db, 42)
-
-        # rollback should NOT be called on success
         db.rollback.assert_not_called()
+        db.commit.assert_not_called()
+
+    def test_strict_mode_rejects_invisible_source(self):
+        db = MagicMock()
+        db.execute.return_value.scalar_one.return_value = False
+
+        with pytest.raises(RuntimeError, match="outside the actor's scope"):
+            sync_incident_to_analytics(db, 42, strict=True)
+
+        db.rollback.assert_not_called()
+
+    def test_strict_success_does_not_commit(self):
+        db = MagicMock()
+        db.execute.return_value.scalar_one.return_value = True
+
+        sync_incident_to_analytics(db, 42, strict=True)
+
+        db.rollback.assert_not_called()
+        db.commit.assert_not_called()
 
 
 # ── T2: upload_incident_bundle guarded commit and RLS re-apply ─────────
